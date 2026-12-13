@@ -126,6 +126,9 @@ h1 { font-size: 34px; margin: 0 0 4px; letter-spacing: .5px; }
 }
 button .muted { color: #555; }
 button .muted b { color: #111; }
+.red-suit { color: var(--red); }
+.card .rep.red-suit { color: var(--red); font-weight: 700; }
+.card .rep { font-weight: 700; color: #1b1b1b; }
 
 </style>
 </head>
@@ -702,11 +705,19 @@ button .muted b { color: #111; }
   }
   const errText = (e) => (e && e.message) || 'Something went wrong.';
 
-  function cardHTML(c, extra, rep) {
+  const redSuit = (suit) => suit === 'H' || suit === 'D';
+  // Card text with the suit coloured as on a real card
+  function labelHTML(text, suit) { return redSuit(suit) ? '<span class="red-suit">' + esc(text) + '</span>' : esc(text); }
+  function slotHTML(sl) {
+    if (K.isJ(sl.c)) return 'Joker (' + labelHTML(K.repLabel(sl), sl.s) + ')';
+    return labelHTML(K.rankLabel(sl.r) + K.SYM[sl.c.s], sl.c.s);
+  }
+  function interpHTML(it) { return (it.type === 'set' ? 'Set: ' : 'Run: ') + it.slots.map(slotHTML).join(' '); }
+  function cardHTML(c, extra, rep, repSuit) {
     if (!c) return '<div class="card empty-pile"></div>';
     if (K.isJ(c)) {
       return '<div class="card joker ' + (extra || '') + '" data-id="' + esc(c.id) + '"><span>JK</span>' +
-        (rep ? '<span class="rep">' + esc(rep) + '</span>' : '<span class="su">★</span>') + '</div>';
+        (rep ? '<span class="rep' + (redSuit(repSuit) ? ' red-suit' : '') + '">' + esc(rep) + '</span>' : '<span class="su">★</span>') + '</div>';
     }
     const red = c.s === 'H' || c.s === 'D' ? ' red' : '';
     return '<div class="card' + red + ' ' + (extra || '') + '" data-id="' + esc(c.id) + '"><span>' + K.rankLabel(c.r) + '</span><span class="su">' + K.SYM[c.s] + '</span></div>';
@@ -953,7 +964,7 @@ button .muted b { color: #111; }
       table += '<div class="owner">' + esc(pname(v, o)) + (o === v.you ? ' (you)' : '') + '</div><div class="melds">';
       for (const m of v.melds.filter((x) => x.owner === o)) {
         table += '<div class="meld' + (o === v.you ? ' mine' : '') + '" data-meld="' + m.id + '">' +
-          m.slots.map((sl, i) => cardHTML(sl.c, '', K.isJ(sl.c) ? '=' + K.repLabel(sl) : '').replace('class="card', 'data-slot="' + i + '" class="card')).join('') + '</div>';
+          m.slots.map((sl, i) => cardHTML(sl.c, '', K.isJ(sl.c) ? '=' + K.repLabel(sl) : '', sl.s).replace('class="card', 'data-slot="' + i + '" class="card')).join('') + '</div>';
       }
       table += '</div>';
     }
@@ -998,7 +1009,7 @@ button .muted b { color: #111; }
     const m = ui.modal;
     const isHost = v && v.host === v.you;
     if (m && m.type === 'choice') {
-      html = '<h2>' + esc(m.title) + '</h2><div class="opts">' + m.options.map((d, i) => '<button data-choice="' + i + '">' + esc(d) + '</button>').join('') +
+      html = '<h2>' + esc(m.title) + '</h2><div class="opts">' + m.options.map((d, i) => '<button data-choice="' + i + '">' + d + '</button>').join('') +
         '</div><button class="ghost" data-act="close">Cancel</button>';
     } else if (m && m.type === 'rules') {
       html = rulesHTML() + '<button data-act="close">Close</button>';
@@ -1061,7 +1072,7 @@ button .muted b { color: #111; }
   function refresh() { if (ui.screen === 'home') renderModal(); else render(); }
   function pickInterp(its, title, cb) {
     if (its.length === 1) return cb(0);
-    ui.modal = { type: 'choice', title, options: its.map(K.describeInterp), cb };
+    ui.modal = { type: 'choice', title, options: its.map(interpHTML), cb };
     render();
   }
   function selectedCards(v) { return orderedHand(v).filter((c) => ui.sel.has(c.id)); }
