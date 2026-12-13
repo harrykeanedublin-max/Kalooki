@@ -6108,13 +6108,21 @@ var require_api = __commonJS({
 // src/server/vercel-entry.js
 var { neon } = require_serverless();
 var { makeHandler } = require_api();
+function findDatabaseUrl(env) {
+  for (const k of ["DATABASE_URL", "POSTGRES_URL"]) if (/^postgres(ql)?:\/\//.test(env[k] || "")) return env[k];
+  const all = Object.keys(env).filter((k) => /^postgres(ql)?:\/\//.test(env[k] || "")).sort();
+  const pooled = all.find((k) => /DATABASE_URL$|POSTGRES_URL$/.test(k)) || all.find((k) => !/UNPOOLED|NON_POOLING|NO_SSL/.test(k)) || all[0];
+  return pooled ? env[pooled] : null;
+}
 module.exports = makeHandler(() => {
-  const url = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+  const url = findDatabaseUrl(process.env);
   if (!url) {
-    const e = new Error("No database connected. In Vercel, add Neon under Storage, connect it to this project, then redeploy.");
+    const names = Object.keys(process.env).filter((k) => /DATABASE|POSTGRES|NEON|^PG/.test(k));
+    const e = new Error("No database connected. In Vercel, open Storage, connect the Neon database to this project (Production ticked), then deploy again." + (names.length ? " Settings found: " + names.join(", ") : " No database settings found at all."));
     e.noDb = true;
     throw e;
   }
   const sql = neon(url);
   return (text, params) => sql.query(text, params || []);
 });
+module.exports.findDatabaseUrl = findDatabaseUrl;
