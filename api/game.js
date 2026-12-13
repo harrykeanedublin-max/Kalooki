@@ -5732,6 +5732,11 @@ var require_engine = __commonJS({
             st.discard.push(c);
             delete c.freed;
             log(st, who + " discarded " + cardLabel(c) + ".");
+            const opponents = activePlayers(st).filter((p) => p.id !== pid);
+            if (penalty(c) >= 10 && opponents.some((p) => !st.opened[p.id])) {
+              st.eventSeq = (st.eventSeq || 0) + 1;
+              st.event = { id: st.eventSeq, type: "risky", by: pid, card: cardLabel(c), suit: c.s, round: st.round };
+            }
             if (st.hands[pid].length === 0) finishRound(st, pid);
             else nextTurn(st);
             return;
@@ -5826,6 +5831,7 @@ var require_engine = __commonJS({
           log: st.log.slice(-25),
           lastRound: st.lastRound || null,
           champion: st.champion || null,
+          event: st.event || null,
           ts: myTurn ? {
             drawn: st.ts.drawn,
             mustUse: st.ts.mustUse.slice(),
