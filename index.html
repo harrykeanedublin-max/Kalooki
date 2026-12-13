@@ -130,6 +130,21 @@ button .muted b { color: #111; }
 .card .rep.red-suit { color: var(--red); font-weight: 700; }
 .card .rep { font-weight: 700; color: #1b1b1b; }
 
+/* Risky Business banner */
+.banner { position: fixed; left: 50%; top: 38%; transform: translate(-50%, -50%); z-index: 60; background: #111; color: #fff;
+  padding: 18px 22px 14px; border-radius: 18px; text-align: center; box-shadow: 0 12px 40px rgba(0,0,0,.6);
+  border: 2px solid var(--accent); animation: banner-in .45s cubic-bezier(.2,1.4,.4,1); min-width: 260px; max-width: 92vw; }
+.banner.out { animation: banner-out .6s ease forwards; }
+.banner-main { display: flex; align-items: center; justify-content: center; gap: 12px; }
+.banner-title { font-size: 28px; font-weight: 800; letter-spacing: .5px; white-space: nowrap; }
+.banner .note { font-size: 30px; color: var(--accent); display: inline-block; animation: note-bob 0.8s ease-in-out infinite alternate; }
+.banner .n2 { animation-delay: .4s; }
+.banner-sub { margin-top: 6px; font-size: 14px; color: #ccc; }
+.banner-sub.red-sub { color: #ff8a8f; }
+@keyframes banner-in { from { transform: translate(-50%, -50%) scale(.4); opacity: 0; } to { transform: translate(-50%, -50%) scale(1); opacity: 1; } }
+@keyframes banner-out { to { transform: translate(-50%, -50%) scale(.9); opacity: 0; } }
+@keyframes note-bob { from { transform: translateY(3px) rotate(-10deg); } to { transform: translateY(-6px) rotate(10deg); } }
+
 </style>
 </head>
 <body>
@@ -534,6 +549,12 @@ button .muted b { color: #111; }
         st.discard.push(c);
         delete c.freed;
         log(st, who + ' discarded ' + cardLabel(c) + '.');
+        // "Risky Business": a card worth 10 or more thrown while any opponent hasn't laid down yet
+        const opponents = activePlayers(st).filter((p) => p.id !== pid);
+        if (penalty(c) >= 10 && opponents.some((p) => !st.opened[p.id])) {
+          st.eventSeq = (st.eventSeq || 0) + 1;
+          st.event = { id: st.eventSeq, type: 'risky', by: pid, card: cardLabel(c), suit: c.s, round: st.round };
+        }
         if (st.hands[pid].length === 0) finishRound(st, pid);
         else nextTurn(st);
         return;
@@ -609,6 +630,7 @@ button .muted b { color: #111; }
       log: st.log.slice(-25),
       lastRound: st.lastRound || null,
       champion: st.champion || null,
+      event: st.event || null,
       ts: myTurn ? {
         drawn: st.ts.drawn,
         mustUse: st.ts.mustUse.slice(),
@@ -838,6 +860,34 @@ button .muted b { color: #111; }
     document.title = myTurn ? 'Your turn - Kalooki' : 'Kalooki';
     ui.view = v;
     render();
+    checkEvent(v);
+  }
+
+  /* ---------------- "Risky Business" banner ---------------- */
+  function checkEvent(v) {
+    const ev = v.event;
+    if (!ev || !game || ev.round !== v.round) return;
+    const key = 'kalooki-seen-' + game.code;
+    const seen = LS.get(key) || 0;
+    if (ev.id <= seen) return;
+    LS.set(key, ev.id);
+    if (ev.type === 'risky') {
+      const who = ev.by === v.you ? 'You' : pname(v, ev.by);
+      showBanner('Risky Business', who + ' threw away ' + ev.card, ev.suit);
+    }
+  }
+  function showBanner(title, sub, suit) {
+    const old = document.querySelector('.banner');
+    if (old) old.remove();
+    const b = document.createElement('div');
+    b.className = 'banner';
+    const red = suit === 'H' || suit === 'D';
+    b.innerHTML = '<div class="banner-main"><span class="note n1">\u266A</span><span class="banner-title">' + esc(title) +
+      '</span><span class="note n2">\u266B</span></div><div class="banner-sub' + (red ? ' red-sub' : '') + '">' + esc(sub) + '</div>';
+    document.body.appendChild(b);
+    b.addEventListener('click', () => b.remove());
+    try { if (navigator.vibrate) navigator.vibrate([60, 60, 60]); } catch (e) {}
+    setTimeout(() => { b.classList.add('out'); setTimeout(() => b.remove(), 600); }, 3500);
   }
 
   /* ---------------- rendering ---------------- */
@@ -1264,7 +1314,7 @@ button .muted b { color: #111; }
     render();
   })();
 
-  window.__kalooki = { ui, get game() { return game; }, poll: () => poll() };
+  window.__kalooki = { ui, showBanner, get game() { return game; }, poll: () => poll() };
 })();
 
 </script>
