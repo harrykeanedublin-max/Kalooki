@@ -755,7 +755,7 @@ button .muted b { color: #111; }
   function orderedHand(v) {
     const byId = {};
     v.hand.forEach((c) => { byId[c.id] = c; });
-    const ids = ui.order.filter((id) => byId[id]);
+    const ids = [...new Set(ui.order)].filter((id) => byId[id]);
     v.hand.forEach((c) => { if (!ids.includes(c.id)) ids.push(c.id); });
     if (ids.join() !== ui.order.join()) { ui.order = ids; if (game) LS.set('kalooki-order-' + game.code, ids); }
     return ids.map((id) => byId[id]);
@@ -1184,6 +1184,9 @@ button .muted b { color: #111; }
     const dx = e.clientX - drag.x0, dy = e.clientY - drag.y0;
     if (!drag.started) {
       if (dx * dx + dy * dy < 64) return;
+      const live = [...document.querySelectorAll('.hand .card')].find((c) => c.dataset.id === drag.id);
+      if (!live) { drag = null; return; }
+      drag.el = live;
       drag.started = true;
       const r = drag.el.getBoundingClientRect();
       drag.offX = drag.x0 - r.left; drag.offY = drag.y0 - r.top;
@@ -1216,7 +1219,7 @@ button .muted b { color: #111; }
     d.el.classList.remove('dragging');
     const hand = document.querySelector('.hand');
     if (hand && game) {
-      ui.order = [...hand.querySelectorAll('.card')].map((c) => c.dataset.id);
+      ui.order = [...new Set([...hand.querySelectorAll('.card')].map((c) => c.dataset.id))];
       LS.set('kalooki-order-' + game.code, ui.order);
     }
     suppressClick = true;
@@ -1314,7 +1317,7 @@ button .muted b { color: #111; }
     render();
   })();
 
-  window.__kalooki = { ui, showBanner, get game() { return game; }, poll: () => poll() };
+  window.__kalooki = { ui, showBanner, render: () => render(), get game() { return game; }, poll: () => poll() };
 })();
 
 </script>
