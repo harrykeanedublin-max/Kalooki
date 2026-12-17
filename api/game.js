@@ -13119,6 +13119,9 @@ var require_engine = __commonJS({
             const card = hand.find((x) => x.id === a.card);
             if (!card) throw KErr("That card is not in your hand.");
             if (isJ(card)) throw KErr("Swap the joker for a real card.");
+            if (!ts.openedAtStart && newMeldValue(st) < OPEN_MIN) {
+              throw KErr("You need to lay down at least " + OPEN_MIN + " before you can take a joker" + (newMeldValue(st) ? " (you have " + newMeldValue(st) + ")." : "."));
+            }
             const ok = card.r === sl.r && (!sl.s || card.s === sl.s);
             if (!ok) throw KErr("That joker stands for " + repLabel(sl) + " - you need that exact card to swap it.");
             const joker = sl.c;
