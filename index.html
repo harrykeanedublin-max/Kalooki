@@ -532,6 +532,10 @@ button .muted b { color: #111; }
         const card = hand.find((x) => x.id === a.card);
         if (!card) throw KErr('That card is not in your hand.');
         if (isJ(card)) throw KErr('Swap the joker for a real card.');
+        // You must be down - at least 40 laid, before this turn or earlier in it - to take a joker
+        if (!ts.openedAtStart && newMeldValue(st) < OPEN_MIN) {
+          throw KErr('You need to lay down at least ' + OPEN_MIN + ' before you can take a joker' + (newMeldValue(st) ? ' (you have ' + newMeldValue(st) + ').' : '.'));
+        }
         const ok = card.r === sl.r && (!sl.s || card.s === sl.s);
         if (!ok) throw KErr('That joker stands for ' + repLabel(sl) + ' - you need that exact card to swap it.');
         const joker = sl.c;
@@ -1254,7 +1258,7 @@ button .muted b { color: #111; }
       '<li>You can only take the discard if you use it on the table that same turn.</li>' +
       '<li>Jokers can\'t be the majority of a meld: 2 jokers in a meld of 3 isn\'t allowed, 2 in 4 is fine.</li>' +
       '<li>A joker in a set stands for a card of a chosen suit. It can\'t be a card that\'s already in play: with one deck, if that card is on the table; with two decks, if both copies are on the table.</li>' +
-      '<li>You can take a joker off the table by swapping in the exact card it stands for, but you must use that joker in the same turn. The same in-play rule applies to where you put it.</li>' +
+      '<li>Once you\'ve laid down at least 40 (in an earlier turn, or earlier in the same turn), you can take a joker off the table by swapping in the exact card it stands for. You must use that joker in the same turn, and the same in-play rule applies to where you put it.</li>' +
       '<li>Once you\'re down you can add cards to anyone\'s melds.</li>' +
       '<li>Go out by laying down all your cards, or by discarding your last card.</li>' +
       '<li>Everyone else scores what\'s left in their hand: ace 11, joker 15, pictures 10, others face value. Go over 200 and you\'re out. Last player standing wins.</li>' +
@@ -1282,7 +1286,13 @@ button .muted b { color: #111; }
     if (!cards.length) return toast('Select cards from your hand, then tap the meld.');
     if (cards.length === 1 && slotIdx != null && m.slots[slotIdx] && K.isJ(m.slots[slotIdx].c) && !K.isJ(cards[0])) {
       const sl = m.slots[slotIdx];
-      if (cards[0].r === sl.r && (!sl.s || cards[0].s === sl.s)) { send({ type: 'swap', meld: meldId, slot: slotIdx, card: cards[0].id }); return; }
+      if (cards[0].r === sl.r && (!sl.s || cards[0].s === sl.s)) {
+        if (!v.ts.openedAtStart && v.ts.newValue < K.OPEN_MIN) {
+          return toast('You need to lay down at least ' + K.OPEN_MIN + ' before you can take a joker' + (v.ts.newValue ? ' (you have ' + v.ts.newValue + ').' : '.'));
+        }
+        send({ type: 'swap', meld: meldId, slot: slotIdx, card: cards[0].id });
+        return;
+      }
     }
     const all = K.layoffInterps(m, cards);
     if (!all.length) return toast('Those cards don\'t fit on that meld.');
