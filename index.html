@@ -6,6 +6,10 @@
 <meta name="theme-color" content="#163a28">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Kalooki">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" id="manifest" href="/api/game?manifest=1">
+<link rel="apple-touch-icon" href="/api/game?icon=192">
 <title>Kalooki</title>
 <style>
 :root {
@@ -144,6 +148,8 @@ button .muted b { color: #111; }
 @keyframes banner-in { from { transform: translate(-50%, -50%) scale(.4); opacity: 0; } to { transform: translate(-50%, -50%) scale(1); opacity: 1; } }
 @keyframes banner-out { to { transform: translate(-50%, -50%) scale(.9); opacity: 0; } }
 @keyframes note-bob { from { transform: translateY(3px) rotate(-10deg); } to { transform: translateY(-6px) rotate(10deg); } }
+.rules ol { padding-left: 20px; }
+.rules ol li { margin-bottom: 6px; font-size: 14px; }
 
 </style>
 </head>
@@ -706,6 +712,125 @@ button .muted b { color: #111; }
     return data;
   }
 
+  /* ---------------- notifications ---------------- */
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone = () => (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+  const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  // 'on' | 'off' | 'blocked' | 'install' (iPhone in Safari) | 'unsupported' | 'unknown'
+  function notifState() {
+    if (isIOS && !standalone()) return 'install';
+    if (!pushSupported()) return 'unsupported';
+    if (Notification.permission === 'denied') return 'blocked';
+    return ui.notifOn ? 'on' : 'off';
+  }
+  let swReg = null;
+  async function getReg() {
+    if (!swReg) swReg = await navigator.serviceWorker.register('/api/game?sw=1', { scope: '/' });
+    return swReg;
+  }
+  function b64ToBytes(b64) {
+    const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+    const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+  }
+  const allGames = () => Object.entries(games()).map(([code, g]) => ({ code, key: g.key }));
+  async function syncSubscription() {
+    const reg = await getReg();
+    const sub = await reg.pushManager.getSubscription();
+    if (!sub) { ui.notifOn = false; return; }
+    ui.notifOn = true;
+    if (allGames().length) await api('subscribe', { sub: sub.toJSON(), games: allGames() });
+  }
+  async function enableNotifications() {
+    const state = notifState();
+    if (state === 'install') { ui.modal = { type: 'install' }; refresh(); return; }
+    if (state === 'unsupported') { toast('This browser can\'t show notifications. Try Chrome or Safari.'); return; }
+    // Must be the first thing awaited, straight from the tap, or the phone won't ask
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      toast(perm === 'denied' ? 'Notifications are blocked. Allow them for this site in your phone\'s settings.' : 'Notifications not turned on.');
+      refreshNotifUI();
+      return;
+    }
+    try {
+      const reg = await getReg();
+      await navigator.serviceWorker.ready;
+      const { publicKey } = await api('pushkey', {});
+      const key = b64ToBytes(publicKey);
+      let sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        // Re-subscribe if the server's key has changed
+        const have = sub.options && sub.options.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+        if (have && have.join() !== key.join()) { await sub.unsubscribe(); sub = null; }
+      }
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      await api('subscribe', { sub: sub.toJSON(), games: allGames() });
+      ui.notifOn = true;
+      toast('Notifications on. You\'ll hear when it\'s your turn.');
+    } catch (e) {
+      console.error(e);
+      toast('Couldn\'t turn on notifications: ' + errText(e));
+    }
+    refreshNotifUI();
+  }
+  async function disableNotifications() {
+    try {
+      const reg = await getReg();
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) { await api('unsubscribe', { endpoint: sub.endpoint }).catch(() => {}); await sub.unsubscribe(); }
+    } catch (e) {}
+    ui.notifOn = false;
+    toast('Notifications off');
+    refreshNotifUI();
+  }
+  function refreshNotifUI() {
+    const el = document.getElementById('notif');
+    if (el && ui.screen === 'home') el.innerHTML = notifPanelHTML();
+    if (ui.screen !== 'home') render();
+  }
+  function notifPanelHTML() {
+    const st = notifState();
+    if (st === 'on') return '<div class="panel row"><div style="flex:1"><b>Turn alerts are on</b><div class="muted">This phone gets a notification when it\'s your move.</div></div><button class="ghost" data-act="notif-off">Turn off</button></div>';
+    if (st === 'blocked') return '<div class="panel"><b>Turn alerts are blocked</b><div class="muted">Allow notifications for this site in your phone\'s settings, then come back.</div></div>';
+    if (st === 'unsupported') return '';
+    if (st === 'install') return '<div class="panel stack"><div><b>Get a notification when it\'s your turn</b><div class="muted">On iPhone, add the game to your Home Screen first.</div></div><button data-act="notif-on">Show me how</button></div>';
+    return '<div class="panel stack"><div><b>Get a notification when it\'s your turn</b></div><button data-act="notif-on">Turn on notifications</button></div>';
+  }
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      const url = e.data && e.data.open;
+      if (!url) return;
+      const code = (new URL(url).hash.match(/g=([A-Z]{5})/) || [])[1];
+      if (code && games()[code]) openGame(code);
+    });
+  }
+
+  /* ---------------- moving games from Safari to the Home Screen app ---------------- */
+  // On iPhone the Home Screen app has its own storage, so games joined in Safari are carried over by a link.
+  function exportGames() {
+    const json = JSON.stringify(games());
+    return btoa(unescape(encodeURIComponent(json))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function importGames(token) {
+    try {
+      const pad = '='.repeat((4 - (token.length % 4)) % 4);
+      const data = JSON.parse(decodeURIComponent(escape(atob((token + pad).replace(/-/g, '+').replace(/_/g, '/')))));
+      let n = 0;
+      for (const [code, g] of Object.entries(data)) {
+        if (/^[A-Z]{5}$/.test(code) && g && typeof g.key === 'string' && !games()[code]) { saveGame(code, { key: g.key, name: g.name || '', created: g.created || Date.now() }); n++; }
+      }
+      if (data && !myName()) { const any = Object.values(data)[0]; if (any && any.name) LS.set('kalooki-name', any.name); }
+      return n;
+    } catch (e) { return -1; }
+  }
+  // Point the Home Screen icon at a link that carries this phone's games
+  function updateManifestLink() {
+    const el = document.getElementById('manifest');
+    if (!el) return;
+    const n = Object.keys(games()).length;
+    el.href = '/api/game?manifest=1' + (n && isIOS && !standalone() ? '&start=' + encodeURIComponent('/#import=' + exportGames()) : '');
+  }
+
   /* ---------------- helpers ---------------- */
   let toastTimer = null;
   function toast(msg) {
@@ -770,6 +895,7 @@ button .muted b { color: #111; }
     try {
       const r = await api('create', { name: myName() });
       saveGame(r.code, { key: r.key, name: myName(), created: Date.now() });
+      afterNewGame();
       openGame(r.code, r);
     } catch (e) { toast(errText(e)); } finally { busy = false; }
   }
@@ -783,11 +909,17 @@ button .muted b { color: #111; }
     try {
       const r = await api('join', { code, name: myName() });
       saveGame(code, { key: r.key, name: myName(), created: Date.now() });
+      afterNewGame();
       openGame(code, r);
     } catch (e) { toast(errText(e)); } finally { busy = false; }
   }
 
   // Check for other players' moves every 1.5s while waiting; less often on your own turn, when nothing else can change
+  function afterNewGame() {
+    updateManifestLink();
+    if (ui.notifOn) syncSubscription().catch(() => {});
+  }
+
   const POLL_WAITING_MS = 1500, POLL_MY_TURN_MS = 5000;
   function openGame(code, first) {
     const info = games()[code];
@@ -920,6 +1052,8 @@ button .muted b { color: #111; }
       '<div class="panel stack"><label class="muted" for="nm">Your name</label>' +
       '<input id="nm" maxlength="16" autocomplete="nickname" placeholder="Your name" value="' + esc(myName()) + '"></div>' +
       '<div id="mylist">' + myListHTML() + '</div>' +
+      '<div id="notif">' + notifPanelHTML() + '</div>' +
+      (isIOS && standalone() ? '<div class="muted" style="text-align:center"><button class="ghost" data-act="paste-games" style="min-height:34px">Bring over games from Safari</button></div>' : '') +
       '<div class="panel stack"><div><b>Join a game</b></div>' +
       '<div class="row"><input id="code" maxlength="5" placeholder="Room code" autocapitalize="characters" autocomplete="off" value="' + esc(hashCode) + '">' +
       '<button class="primary" data-act="join">Join</button></div></div>' +
@@ -1061,6 +1195,14 @@ button .muted b { color: #111; }
     if (m && m.type === 'choice') {
       html = '<h2>' + esc(m.title) + '</h2><div class="opts">' + m.options.map((d, i) => '<button data-choice="' + i + '">' + d + '</button>').join('') +
         '</div><button class="ghost" data-act="close">Cancel</button>';
+    } else if (m && m.type === 'install') {
+      html = '<h2>Turn alerts on iPhone</h2><div class="rules"><p>Apple only allows notifications from games added to the Home Screen.</p><ol>' +
+        '<li>Tap the <b>Share</b> button in Safari (the square with an arrow).</li>' +
+        '<li>Scroll down and tap <b>Add to Home Screen</b>, then <b>Add</b>.</li>' +
+        '<li>Open <b>Kalooki</b> from the new icon on your Home Screen.</li>' +
+        '<li>Tap <b>Turn on notifications</b> there and choose <b>Allow</b>.</li></ol>' +
+        (Object.keys(games()).length ? '<p class="muted">Your games should come across automatically. If they don\'t, tap the button below first, then in the Home Screen app tap <b>Bring over games from Safari</b>.</p><button data-act="copy-games">Copy my games</button>' : '') +
+        '</div><button class="ghost" data-act="close" style="margin-top:8px">Close</button>';
     } else if (m && m.type === 'rules') {
       html = rulesHTML() + '<button data-act="close">Close</button>';
     } else if (m && m.type === 'log' && v) {
@@ -1070,6 +1212,8 @@ button .muted b { color: #111; }
         '<button data-act="share">Invite link (room ' + esc(v.code) + ')</button>' +
         '<button data-act="rules">Rules</button>' +
         '<button data-act="log">Game log</button>' +
+        (notifState() === 'on' ? '<button data-act="notif-off">Turn off notifications</button>'
+          : notifState() === 'unsupported' || notifState() === 'blocked' ? '' : '<button data-act="notif-on">Turn on notifications</button>') +
         (isHost && v.phase === 'play' ? '<button data-act="void">Scrap this round (no points)</button>' : '') +
         (isHost ? v.players.filter((p) => p.id !== v.you && !p.out).map((p) => '<button data-act="drop" data-pid="' + esc(p.id) + '">Remove ' + esc(p.name) + ' from the game</button>').join('') : '') +
         '<button data-act="home">Back to my games</button>' +
@@ -1256,6 +1400,22 @@ button .muted b { color: #111; }
           return;
         }
         case 'home': goHome(); return;
+        case 'notif-on': ui.modal = null; enableNotifications(); return;
+        case 'notif-off': ui.modal = null; disableNotifications(); return;
+        case 'copy-games': {
+          const link = location.origin + '/#import=' + exportGames();
+          (navigator.clipboard ? navigator.clipboard.writeText(link) : Promise.reject()).then(() => toast('Copied. Now open Kalooki from your Home Screen.'), () => toast(link));
+          return;
+        }
+        case 'paste-games': {
+          (navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText() : Promise.reject()).then((t) => {
+            const m = String(t).match(/import=([A-Za-z0-9_-]+)/);
+            const n = m ? importGames(m[1]) : -1;
+            if (n < 0) toast('Nothing to bring over. In Safari, open the game, tap Show me how, then Copy my games.');
+            else { toast(n ? 'Brought over ' + n + (n === 1 ? ' game' : ' games') : 'Those games are already here'); if (ui.notifOn) syncSubscription().catch(() => {}); renderHome(); }
+          }, () => toast('Couldn\'t read the clipboard. Allow paste when asked.'));
+          return;
+        }
         case 'rules': ui.modal = { type: 'rules' }; refresh(); return;
         case 'log': ui.modal = { type: 'log' }; render(); return;
         case 'menu': ui.modal = { type: 'menu' }; render(); return;
@@ -1312,6 +1472,15 @@ button .muted b { color: #111; }
   // Opening an invite link for a game we already know goes straight into it
   (function boot() {
     const hash = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+    if (hash.get('import')) {
+      const n = importGames(hash.get('import'));
+      history.replaceState(null, '', location.pathname + location.search);
+      if (n > 0) setTimeout(() => toast('Brought over ' + n + (n === 1 ? ' game' : ' games')), 300);
+    }
+    updateManifestLink();
+    if (pushSupported() && !(isIOS && !standalone())) {
+      syncSubscription().then(refreshNotifUI, () => {});
+    }
     const code = (hash.get('g') || '').toUpperCase();
     if (code && games()[code]) { openGame(code); return; }
     render();
