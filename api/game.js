@@ -12900,16 +12900,22 @@ var require_engine = __commonJS({
       function newGame() {
         return { v: 1, phase: "lobby", players: [], round: 0, dealer: -1, log: [], turn: null };
       }
-      function addPlayer(st, id, name) {
+      function addPlayer(st, id, name, bot) {
         if (st.phase !== "lobby") throw KErr("The game has already started.");
         if (st.players.length >= MAX_PLAYERS) throw KErr("The table is full (4 players max).");
-        if (st.players.some((p) => p.id === id)) return;
-        st.players.push({ id, name: String(name || "Player").slice(0, 16), score: 0, out: false, left: false });
+        if (st.players.some((p2) => p2.id === id)) return;
+        const p = { id, name: String(name || "Player").slice(0, 24), score: 0, out: false, left: false };
+        if (bot) {
+          p.bot = true;
+          p.level = bot;
+        }
+        st.players.push(p);
       }
       const activePlayers = (st) => st.players.filter((p) => !p.out);
       const pname = (st, id) => (st.players.find((p) => p.id === id) || {}).name || "Someone";
       const idxOf = (st, id) => st.players.findIndex((p) => p.id === id);
       function log(st, msg) {
+        st.logSeq = (st.logSeq || st.log.length) + 1;
         st.log.push(msg);
         if (st.log.length > 60) st.log.splice(0, st.log.length - 60);
       }
@@ -12939,6 +12945,7 @@ var require_engine = __commonJS({
         st.stock = deck;
         st.melds = [];
         st.meldSeq = 0;
+        st.pickups = {};
         st.phase = "play";
         st.lastRound = null;
         log(st, "Round " + st.round + ": " + pname(st, st.players[st.dealer].id) + " dealt (" + st.decks + (st.decks > 1 ? " decks" : " deck") + ").");
@@ -13002,6 +13009,8 @@ var require_engine = __commonJS({
         }
       }
       function nextTurn(st) {
+        st.marks = st.marks || {};
+        st.marks[st.turn] = st.logSeq || st.log.length;
         beginTurn(st, st.players[nextActiveIdx(st, idxOf(st, st.turn))].id);
       }
       function reshuffle(st, rnd) {
@@ -13057,6 +13066,8 @@ var require_engine = __commonJS({
               ts.fromDiscard = c.id;
               ts.mustUse.push(c.id);
               ts.drawn = true;
+              st.pickups = st.pickups || {};
+              (st.pickups[pid] = st.pickups[pid] || []).push({ r: c.r, s: c.s });
               log(st, who + " took " + cardLabel(c) + " from the discard pile.");
             } else {
               if (!st.stock.length) reshuffle(st, rnd);
@@ -13231,6 +13242,8 @@ var require_engine = __commonJS({
             score: p.score,
             out: p.out,
             left: p.left,
+            bot: !!p.bot,
+            level: p.level || null,
             cards: st.hands && st.hands[p.id] ? st.hands[p.id].length : 0,
             opened: !!(st.opened && st.opened[p.id])
           })),
@@ -13245,6 +13258,12 @@ var require_engine = __commonJS({
           lastRound: st.lastRound || null,
           champion: st.champion || null,
           event: st.event || null,
+          recent: (() => {
+            const seq = st.logSeq || st.log.length;
+            const first = seq - st.log.length + 1;
+            const mark = st.marks && st.marks[pid] || 0;
+            return st.log.filter((_, i) => first + i > mark).slice(-6);
+          })(),
           ts: myTurn ? {
             drawn: st.ts.drawn,
             mustUse: st.ts.mustUse.slice(),
@@ -13277,6 +13296,7 @@ var require_engine = __commonJS({
         describeInterp,
         jokerBlock,
         playable,
+        newMeldValue,
         newGame,
         addPlayer,
         startRound,
@@ -13293,6 +13313,342 @@ var require_engine = __commonJS({
   }
 });
 
+// src/bot.js
+var require_bot = __commonJS({
+  "src/bot.js"(exports2, module2) {
+    "use strict";
+    var K = require_engine();
+    var LEVELS = {
+      easy: {
+        jokersInMelds: true,
+        takeDiscard: 0.4,
+        // often ignores a useful discard
+        swapJokers: false,
+        // never takes jokers off the table
+        layoffChance: 0.6,
+        // sometimes forgets to add to melds
+        discardSloppiness: 0.4,
+        // often throws a random card
+        penaltyWeight: 0.1,
+        // doesn't worry about holding high cards
+        watchOpponents: false
+      },
+      medium: {
+        jokersInMelds: true,
+        takeDiscard: 1,
+        swapJokers: true,
+        layoffChance: 1,
+        discardSloppiness: 0.1,
+        penaltyWeight: 0.5,
+        watchOpponents: false
+      },
+      hard: {
+        jokersInMelds: true,
+        takeDiscard: 1,
+        swapJokers: true,
+        layoffChance: 1,
+        discardSloppiness: 0,
+        penaltyWeight: 0.6,
+        watchOpponents: true
+      }
+    };
+    var stats = { fallbacks: 0, lastError: null };
+    var BOT_NAMES = { easy: "Eddie", medium: "Maggie", hard: "Hal" };
+    var LEVEL_LABEL = { easy: "Easy", medium: "Medium", hard: "Hard" };
+    function botName(level, n) {
+      return BOT_NAMES[level] + (n > 1 ? " " + n : "") + " (" + LEVEL_LABEL[level] + ")";
+    }
+    function restore(st, json) {
+      const o = JSON.parse(json);
+      for (const k of Object.keys(st)) delete st[k];
+      Object.assign(st, o);
+    }
+    function tryAct(st, pid, a, rnd) {
+      const before = JSON.stringify(st);
+      try {
+        K.act(st, pid, a, rnd);
+        return true;
+      } catch (e) {
+        if (!e.kalooki) throw e;
+        restore(st, before);
+        return false;
+      }
+    }
+    var isDown = (st, pid) => !!(st.ts && (st.ts.openedAtStart || K.newMeldValue(st) >= K.OPEN_MIN));
+    var stillMyTurn = (st, pid) => st.phase === "play" && st.turn === pid;
+    function combos(arr, k, cap) {
+      const out = [];
+      (function go(start, acc) {
+        if (out.length >= cap) return;
+        if (acc.length === k) {
+          out.push(acc.slice());
+          return;
+        }
+        for (let i = start; i < arr.length; i++) {
+          acc.push(arr[i]);
+          go(i + 1, acc);
+          acc.pop();
+        }
+      })(0, []);
+      return out;
+    }
+    function candidates(st, hand, cfg) {
+      const jokers = cfg.jokersInMelds ? hand.filter(K.isJ) : [];
+      const real = hand.filter((c) => !K.isJ(c));
+      const groups = [];
+      const byRank = {};
+      real.forEach((c) => {
+        (byRank[c.r] = byRank[c.r] || []).push(c);
+      });
+      for (const cs of Object.values(byRank)) {
+        for (let size = 3; size <= cs.length; size++) combos(cs, size, 40).forEach((g) => groups.push(g));
+        for (let j = 1; j <= jokers.length; j++) {
+          const need = Math.max(j, 3 - j);
+          if (cs.length >= need) combos(cs, need, 20).forEach((g) => groups.push(g.concat(jokers.slice(0, j))));
+          if (cs.length > need) groups.push(cs.concat(jokers.slice(0, j)));
+        }
+      }
+      for (const suit of K.SUITS) {
+        const byR = {};
+        real.filter((c) => c.s === suit).forEach((c) => {
+          if (!byR[c.r]) byR[c.r] = c;
+        });
+        for (let lo = 2; lo <= 12; lo++) {
+          for (let hi = lo + 2; hi <= Math.min(14, lo + 10); hi++) {
+            const len = hi - lo + 1;
+            const present = [];
+            for (let r = lo; r <= hi; r++) if (byR[r]) present.push(byR[r]);
+            const missing = len - present.length;
+            if (!present.length || missing > jokers.length || missing * 2 > len) continue;
+            if (!byR[lo] && !byR[hi] && len > 3) continue;
+            groups.push(present.concat(jokers.slice(0, missing)));
+          }
+        }
+      }
+      const seen = /* @__PURE__ */ new Set();
+      const out = [];
+      for (const g of groups) {
+        const ids = g.map((c) => c.id);
+        const key = ids.slice().sort().join();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const its = K.playable(st.melds, st.decks, K.interps(g), null, new Set(ids)).its;
+        if (!its.length) continue;
+        const value = Math.max(...its.map((it) => K.meldValue(it)));
+        out.push({ ids, value, jokers: g.filter(K.isJ).length });
+      }
+      return out;
+    }
+    function bestCombo(cands, maxNodes) {
+      const list = cands.slice().sort((a, b) => b.value - a.value || a.jokers - b.jokers);
+      let best = { v: 0, list: [], jokers: 0 };
+      let nodes = 0;
+      const used = /* @__PURE__ */ new Set();
+      const total = list.reduce((t, c) => t + c.value, 0);
+      (function dfs(i, chosen, v, jk, remaining) {
+        if (++nodes > maxNodes) return;
+        if (v > best.v || v === best.v && jk < best.jokers) best = { v, list: chosen.slice(), jokers: jk };
+        if (v + remaining <= best.v) return;
+        for (let j = i; j < list.length; j++) {
+          const c = list[j];
+          remaining -= c.value;
+          if (c.ids.some((id) => used.has(id))) continue;
+          c.ids.forEach((id) => used.add(id));
+          chosen.push(c);
+          dfs(j + 1, chosen, v + c.value, jk + c.jokers, remaining);
+          chosen.pop();
+          c.ids.forEach((id) => used.delete(id));
+        }
+      })(0, [], 0, 0, total);
+      return best;
+    }
+    function layMeld(st, pid, ids, rnd) {
+      const hand = st.hands[pid];
+      const cards = ids.map((id) => hand.find((c) => c.id === id));
+      if (cards.some((c) => !c)) return false;
+      const its = K.playable(st.melds, st.decks, K.interps(cards), null, new Set(ids)).its;
+      if (!its.length) return false;
+      let bi = 0;
+      its.forEach((it, i) => {
+        if (K.meldValue(it) > K.meldValue(its[bi])) bi = i;
+      });
+      return tryAct(st, pid, { type: "meld", cards: ids, choice: bi }, rnd);
+    }
+    function layDownWhatWeCan(st, pid, cfg, rnd) {
+      for (let pass = 0; pass < 4 && stillMyTurn(st, pid); pass++) {
+        const best = bestCombo(candidates(st, st.hands[pid], cfg), 6e3);
+        if (!best.list.length) return;
+        const laid = K.newMeldValue(st);
+        if (!isDown(st, pid) && laid + best.v < K.OPEN_MIN) return;
+        let any = false;
+        for (const c of best.list) {
+          if (!stillMyTurn(st, pid)) return;
+          if (layMeld(st, pid, c.ids, rnd)) any = true;
+        }
+        if (!any) return;
+      }
+    }
+    function layOffs(st, pid, cfg, rnd) {
+      if (!isDown(st, pid)) return;
+      let changed = true;
+      for (let guard = 0; changed && guard < 20 && stillMyTurn(st, pid); guard++) {
+        changed = false;
+        const hand = st.hands[pid].slice().sort((a, b) => K.isJ(a) - K.isJ(b));
+        for (const c of hand) {
+          if (!stillMyTurn(st, pid)) return;
+          if (K.isJ(c) && cfg.jokersInMelds && st.hands[pid].length > 2) continue;
+          if (rnd() > cfg.layoffChance) continue;
+          for (const m of st.melds) {
+            const its = K.playable(st.melds, st.decks, K.layoffInterps(m, [c]), m.id, /* @__PURE__ */ new Set([c.id])).its;
+            if (its.length && tryAct(st, pid, { type: "layoff", meld: m.id, cards: [c.id], choice: 0 }, rnd)) {
+              changed = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    function swapJokers(st, pid, cfg, rnd) {
+      if (!cfg.swapJokers || !isDown(st, pid)) return;
+      for (let guard = 0; guard < 4 && stillMyTurn(st, pid); guard++) {
+        let did = false;
+        for (const m of st.melds) {
+          for (let i = 0; i < m.slots.length && !did; i++) {
+            const sl = m.slots[i];
+            if (!K.isJ(sl.c)) continue;
+            const card = st.hands[pid].find((c) => !K.isJ(c) && c.r === sl.r && (!sl.s || c.s === sl.s));
+            if (!card) continue;
+            const before = JSON.stringify(st);
+            if (!tryAct(st, pid, { type: "swap", meld: m.id, slot: i, card: card.id }, rnd)) continue;
+            layDownWhatWeCan(st, pid, cfg, rnd);
+            if (stillMyTurn(st, pid) && st.ts.mustUse.length) {
+              const jid = st.ts.mustUse[0];
+              const j = st.hands[pid].find((c) => c.id === jid);
+              for (const m2 of st.melds) {
+                if (!j) break;
+                const its = K.playable(st.melds, st.decks, K.layoffInterps(m2, [j]), m2.id, /* @__PURE__ */ new Set([jid])).its;
+                if (its.length && tryAct(st, pid, { type: "layoff", meld: m2.id, cards: [jid], choice: 0 }, rnd)) break;
+              }
+            }
+            if (stillMyTurn(st, pid) && st.ts.mustUse.length) {
+              restore(st, before);
+              continue;
+            }
+            did = true;
+          }
+          if (did || !stillMyTurn(st, pid)) break;
+        }
+        if (!did) return;
+      }
+    }
+    function playMelds(st, pid, cfg, rnd) {
+      layDownWhatWeCan(st, pid, cfg, rnd);
+      if (!stillMyTurn(st, pid)) return;
+      swapJokers(st, pid, cfg, rnd);
+      if (!stillMyTurn(st, pid)) return;
+      layOffs(st, pid, cfg, rnd);
+    }
+    function keepScore(st, pid, c, cfg) {
+      if (K.isJ(c)) return 1e3;
+      const hand = st.hands[pid];
+      let s = 0;
+      for (const o of hand) {
+        if (o === c || K.isJ(o)) continue;
+        if (o.r === c.r) s += 6;
+        if (o.s === c.s) {
+          const d = Math.abs(o.r - c.r);
+          if (d === 1) s += 6;
+          else if (d === 2) s += 3;
+        }
+      }
+      s -= K.penalty(c) * cfg.penaltyWeight;
+      if (cfg.watchOpponents) {
+        const opponents = st.players.filter((p) => !p.out && p.id !== pid);
+        if (opponents.some((p) => st.opened[p.id]) && st.melds.some((m) => K.layoffInterps(m, [c]).length)) s += 9;
+        for (const p of opponents) {
+          for (const k of st.pickups && st.pickups[p.id] || []) {
+            if (k.s === "J") continue;
+            if (k.r === c.r) s += 5;
+            if (k.s === c.s && Math.abs(k.r - c.r) <= 2) s += 4;
+          }
+        }
+      }
+      return s;
+    }
+    function discardBest(st, pid, cfg, rnd) {
+      const hand = st.hands[pid];
+      const allowed = hand.filter((c) => !st.ts.mustUse.includes(c.id));
+      let order;
+      if (rnd() < cfg.discardSloppiness) {
+        const nonJ = allowed.filter((c) => !K.isJ(c));
+        const pool = nonJ.length ? nonJ : allowed;
+        order = [pool[Math.floor(rnd() * pool.length)]].concat(allowed);
+      } else {
+        order = allowed.slice().sort((a, b) => keepScore(st, pid, a, cfg) - keepScore(st, pid, b, cfg));
+      }
+      for (const c of order) if (tryAct(st, pid, { type: "discard", card: c.id }, rnd)) return true;
+      return false;
+    }
+    function wantsDiscard(st, pid, cfg, rnd) {
+      if (!st.discard.length || rnd() > cfg.takeDiscard) return false;
+      const top = st.discard[st.discard.length - 1];
+      if (K.isJ(top) && !cfg.jokersInMelds) return false;
+      const trial = JSON.parse(JSON.stringify(st));
+      if (!tryAct(trial, pid, { type: "draw", src: "discard" }, rnd)) return false;
+      playMelds(trial, pid, Object.assign({}, cfg, { layoffChance: 1 }), rnd);
+      if (!stillMyTurn(trial, pid)) return trial.phase !== "play";
+      return trial.ts.mustUse.length === 0;
+    }
+    function botTurn(st, pid, rnd) {
+      rnd = rnd || Math.random;
+      const p = st.players.find((x) => x.id === pid);
+      const cfg = LEVELS[p && p.level || "medium"] || LEVELS.medium;
+      const start = JSON.stringify(st);
+      try {
+        let took = false;
+        if (wantsDiscard(st, pid, cfg, rnd)) took = tryAct(st, pid, { type: "draw", src: "discard" }, rnd);
+        if (!took) K.act(st, pid, { type: "draw", src: "stock" }, rnd);
+        playMelds(st, pid, cfg, rnd);
+        if (!stillMyTurn(st, pid)) return;
+        if (st.ts.mustUse.length) {
+          K.act(st, pid, { type: "undo" }, rnd);
+          if (!st.ts.drawn) K.act(st, pid, { type: "draw", src: "stock" }, rnd);
+          playMelds(st, pid, cfg, rnd);
+          if (!stillMyTurn(st, pid)) return;
+        }
+        if (!discardBest(st, pid, cfg, rnd)) throw new Error("no legal discard");
+      } catch (e) {
+        stats.fallbacks++;
+        stats.lastError = e && e.message;
+        restore(st, start);
+        K.act(st, pid, { type: "draw", src: "stock" }, rnd);
+        const c = st.hands[pid].find((x) => !K.isJ(x)) || st.hands[pid][0];
+        K.act(st, pid, { type: "discard", card: c.id }, rnd);
+      }
+    }
+    function runBots(st, rnd) {
+      for (let guard = 0; guard < 40; guard++) {
+        if (st.phase === "roundEnd" || st.phase === "over") {
+          const humansIn = st.players.filter((p2) => !p2.bot && !p2.out);
+          if (st.phase === "roundEnd" && !humansIn.length) {
+            const left = st.players.filter((p2) => !p2.out).sort((a, b) => a.score - b.score);
+            st.phase = "over";
+            st.champion = left[0] ? left[0].id : null;
+            st.logSeq = (st.logSeq || st.log.length) + 1;
+            st.log.push((left[0] ? left[0].name : "Nobody") + " wins the game!");
+          }
+          return;
+        }
+        if (st.phase !== "play") return;
+        const p = st.players.find((x) => x.id === st.turn);
+        if (!p || !p.bot) return;
+        botTurn(st, p.id, rnd);
+      }
+    }
+    module2.exports = { botTurn, runBots, botName, LEVELS, candidates, bestCombo, stats };
+  }
+});
+
 // src/server/icons.js
 var require_icons = __commonJS({
   "src/server/icons.js"(exports2, module2) {
@@ -13306,6 +13662,13 @@ var require_api2 = __commonJS({
     "use strict";
     var crypto4 = require("crypto");
     var K = require_engine();
+    var B = require_bot();
+    var LEVEL_OK = { easy: 1, medium: 1, hard: 1 };
+    function addBot(st, level) {
+      if (!LEVEL_OK[level]) throw httpErr(400, "Pick Easy, Medium or Hard.");
+      const n = st.players.filter((p) => p.bot && p.level === level).length + 1;
+      K.addPlayer(st, "bot-" + level + "-" + n + "-" + crypto4.randomBytes(3).toString("hex"), B.botName(level, n), level);
+    }
     var rnd = () => crypto4.randomInt(0, 4294967296) / 4294967296;
     var LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
     var randCode = () => Array.from({ length: 5 }, () => LETTERS[crypto4.randomInt(0, LETTERS.length)]).join("");
@@ -13447,6 +13810,12 @@ var require_api2 = __commonJS({
             st.host = pid;
             st.keys = { [key]: pid };
             st.created = Date.now();
+            const bots = Array.isArray(b.bots) ? b.bots.slice(0, 3) : [];
+            bots.forEach((lv) => addBot(st, String(lv)));
+            if (bots.length && b.start) {
+              K.startRound(st, rnd);
+              B.runBots(st, rnd);
+            }
             const rows = await query(
               "INSERT INTO kalooki_games (code, state) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING version",
               [code, JSON.stringify(st)]
@@ -13483,6 +13852,7 @@ var require_api2 = __commonJS({
             pid = who(st, key);
             before = snapshotOf(st);
             K.act(st, pid, b.a, rnd);
+            B.runBots(st, rnd);
           });
           await notify(code, turnMessages(code, before, r.st, pid), ctx);
           return view(r.st, pid, r.v, code);
@@ -13517,6 +13887,11 @@ var require_api2 = __commonJS({
                   for (const k in st.keys) if (st.keys[k] === b.pid) delete st.keys[k];
                 }
                 break;
+              case "addbot":
+                if (!isHost) throw K.err("Only the host can add computer players.");
+                if (st.phase !== "lobby") throw K.err("Computer players can only join before the first deal.");
+                addBot(st, String(b.level));
+                break;
               case "leave":
                 if (st.phase === "lobby" && pid !== st.host) {
                   K.dropPlayer(st, pid);
@@ -13526,6 +13901,7 @@ var require_api2 = __commonJS({
               default:
                 throw httpErr(400, "Unknown command.");
             }
+            B.runBots(st, rnd);
           });
           await notify(code, turnMessages(code, before, r.st, pid), ctx);
           return view(r.st, pid, r.v, code);
