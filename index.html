@@ -150,6 +150,11 @@ button .muted b { color: #111; }
 @keyframes note-bob { from { transform: translateY(3px) rotate(-10deg); } to { transform: translateY(-6px) rotate(10deg); } }
 .rules ol { padding-left: 20px; }
 .rules ol li { margin-bottom: 6px; font-size: 14px; }
+.seg { display: flex; gap: 6px; }
+.seg button { flex: 1; background: transparent; color: var(--ink); border: 1px solid rgba(255,255,255,.35); min-height: 40px; }
+.seg button.on { background: var(--card); color: var(--card-ink); border-color: var(--card); }
+.recent { font-size: 12px; color: var(--muted); margin-bottom: 6px; max-height: 92px; overflow-y: auto; }
+.recent div { padding: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 </style>
 </head>
@@ -321,17 +326,23 @@ button .muted b { color: #111; }
     return { v: 1, phase: 'lobby', players: [], round: 0, dealer: -1, log: [], turn: null };
   }
 
-  function addPlayer(st, id, name) {
+  function addPlayer(st, id, name, bot) {
     if (st.phase !== 'lobby') throw KErr('The game has already started.');
     if (st.players.length >= MAX_PLAYERS) throw KErr('The table is full (4 players max).');
     if (st.players.some((p) => p.id === id)) return;
-    st.players.push({ id, name: String(name || 'Player').slice(0, 16), score: 0, out: false, left: false });
+    const p = { id, name: String(name || 'Player').slice(0, 24), score: 0, out: false, left: false };
+    if (bot) { p.bot = true; p.level = bot; }
+    st.players.push(p);
   }
 
   const activePlayers = (st) => st.players.filter((p) => !p.out);
   const pname = (st, id) => (st.players.find((p) => p.id === id) || {}).name || 'Someone';
   const idxOf = (st, id) => st.players.findIndex((p) => p.id === id);
-  function log(st, msg) { st.log.push(msg); if (st.log.length > 60) st.log.splice(0, st.log.length - 60); }
+  function log(st, msg) {
+    st.logSeq = (st.logSeq || st.log.length) + 1;
+    st.log.push(msg);
+    if (st.log.length > 60) st.log.splice(0, st.log.length - 60);
+  }
 
   function nextActiveIdx(st, from) {
     const n = st.players.length;
@@ -357,6 +368,7 @@ button .muted b { color: #111; }
     st.stock = deck;
     st.melds = [];
     st.meldSeq = 0;
+    st.pickups = {};
     st.phase = 'play';
     st.lastRound = null;
     log(st, 'Round ' + st.round + ': ' + pname(st, st.players[st.dealer].id) + ' dealt (' + st.decks + (st.decks > 1 ? ' decks' : ' deck') + ').');
@@ -418,6 +430,8 @@ button .muted b { color: #111; }
   }
 
   function nextTurn(st) {
+    st.marks = st.marks || {};
+    st.marks[st.turn] = st.logSeq || st.log.length;
     beginTurn(st, st.players[nextActiveIdx(st, idxOf(st, st.turn))].id);
   }
 
@@ -474,6 +488,8 @@ button .muted b { color: #111; }
           ts.fromDiscard = c.id;
           ts.mustUse.push(c.id);
           ts.drawn = true;
+          st.pickups = st.pickups || {};
+          (st.pickups[pid] = st.pickups[pid] || []).push({ r: c.r, s: c.s });
           log(st, who + ' took ' + cardLabel(c) + ' from the discard pile.');
         } else {
           if (!st.stock.length) reshuffle(st, rnd);
@@ -626,7 +642,7 @@ button .muted b { color: #111; }
       you: pid,
       decks: st.decks || 0,
       players: st.players.map((p) => ({
-        id: p.id, name: p.name, score: p.score, out: p.out, left: p.left,
+        id: p.id, name: p.name, score: p.score, out: p.out, left: p.left, bot: !!p.bot, level: p.level || null,
         cards: st.hands && st.hands[p.id] ? st.hands[p.id].length : 0,
         opened: !!(st.opened && st.opened[p.id]),
       })),
@@ -641,6 +657,13 @@ button .muted b { color: #111; }
       lastRound: st.lastRound || null,
       champion: st.champion || null,
       event: st.event || null,
+      recent: (() => {
+        // What happened since this player's last turn ended (up to 6 lines)
+        const seq = st.logSeq || st.log.length;
+        const first = seq - st.log.length + 1;
+        const mark = (st.marks && st.marks[pid]) || 0;
+        return st.log.filter((_, i) => first + i > mark).slice(-6);
+      })(),
       ts: myTurn ? {
         drawn: st.ts.drawn,
         mustUse: st.ts.mustUse.slice(),
@@ -655,7 +678,7 @@ button .muted b { color: #111; }
     err: KErr,
     SUITS, SYM, HAND_SIZE, OPEN_MIN, ELIMINATE_ABOVE, MAX_PLAYERS,
     isJ, rankLabel, cardLabel, repLabel, slotLabel, penalty, slotValue, meldValue,
-    makeDeck, shuffle, interps, layoffInterps, describeInterp, jokerBlock, playable,
+    makeDeck, shuffle, interps, layoffInterps, describeInterp, jokerBlock, playable, newMeldValue,
     newGame, addPlayer, startRound, act, dropPlayer, voidRound, resetGame, viewFor, activePlayers,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
@@ -687,6 +710,7 @@ button .muted b { color: #111; }
   const ui = {
     screen: 'home', view: null, sel: new Set(), status: '', modal: null,
     prevHand: null, newIds: new Set(), wasMyTurn: false, order: [], sortNext: 'suit',
+    botLevel: (LS.get('kalooki-bot') || {}).level || 'medium', botCount: (LS.get('kalooki-bot') || {}).count || 1,
   };
   let game = null; // { code, key, v, timer }
 
@@ -893,11 +917,11 @@ button .muted b { color: #111; }
 
   /* ---------------- opening games ---------------- */
   let busy = false;
-  async function createGame() {
+  async function createGame(bots) {
     if (busy) return;
     busy = true;
     try {
-      const r = await api('create', { name: myName() });
+      const r = await api('create', bots ? { name: myName(), bots, start: true } : { name: myName() });
       saveGame(r.code, { key: r.key, name: myName(), created: Date.now() });
       afterNewGame();
       openGame(r.code, r);
@@ -1061,12 +1085,23 @@ button .muted b { color: #111; }
       '<div class="panel stack"><div><b>Join a game</b></div>' +
       '<div class="row"><input id="code" maxlength="5" placeholder="Room code" autocapitalize="characters" autocomplete="off" value="' + esc(hashCode) + '">' +
       '<button class="primary" data-act="join">Join</button></div></div>' +
-      '<div class="panel stack"><div><b>Start a game</b></div><div class="muted">You\'ll get a room code and an invite link for your friends.</div>' +
+      '<div class="panel stack" id="vsbot">' + vsBotHTML() + '</div>' +
+      '<div class="panel stack"><div><b>Start a game with friends</b></div><div class="muted">You\'ll get a room code and an invite link for your friends. You can add computer players too.</div>' +
       '<button data-act="host">Host a new game</button></div>' +
       '<button class="ghost" data-act="rules">Rules</button>' +
       '</div>';
     renderModal();
     refreshMine();
+  }
+  const LEVELS = [['easy', 'Easy'], ['medium', 'Medium'], ['hard', 'Hard']];
+  function vsBotHTML() {
+    const lv = ui.botLevel || 'medium', n = ui.botCount || 1;
+    const seg = (act, items, cur) => '<div class="seg">' + items.map(([v, label]) =>
+      '<button class="' + (String(v) === String(cur) ? 'on' : '') + '" data-act="' + act + '" data-v="' + v + '">' + label + '</button>').join('') + '</div>';
+    return '<div><b>Play the computer</b></div>' +
+      '<div class="muted">Difficulty</div>' + seg('bot-level', LEVELS, lv) +
+      '<div class="muted">Opponents</div>' + seg('bot-count', [[1, '1'], [2, '2'], [3, '3']], n) +
+      '<button class="primary" data-act="play-bots">Start</button>';
   }
   let mine = {};
   function myListHTML() {
@@ -1102,14 +1137,17 @@ button .muted b { color: #111; }
   function renderLobby(v) {
     app.className = '';
     const isHost = v.host === v.you;
-    const list = v.players.map((p) => '<li><span>' + esc(p.name) + (p.id === v.host ? ' (host)' : '') + (p.id === v.you ? ' - you' : '') + '</span>' +
+    const list = v.players.map((p) => '<li><span>' + esc(p.name) + (p.bot ? ' - computer' : '') + (p.id === v.host ? ' (host)' : '') + (p.id === v.you ? ' - you' : '') + '</span>' +
       (isHost && p.id !== v.you ? '<button class="ghost" style="min-height:28px;padding:2px 8px" data-act="drop" data-pid="' + esc(p.id) + '">Remove</button>' : '') + '</li>').join('');
     app.innerHTML =
       '<div class="wrap stack">' +
       (ui.status ? '<div class="netbar" style="border-radius:10px">' + esc(ui.status) + '</div>' : '') +
       '<div class="panel stack"><div class="muted" style="text-align:center">Room code</div><div class="big-code">' + esc(v.code) + '</div>' +
       '<button data-act="share">Invite friends</button></div>' +
-      '<div class="panel"><b>Players (' + v.players.length + '/4)</b><ul class="plist">' + list + '</ul></div>' +
+      '<div class="panel"><b>Players (' + v.players.length + '/4)</b><ul class="plist">' + list + '</ul>' +
+      (isHost && v.players.length < 4 ? '<div class="muted" style="margin-top:10px">Add a computer player</div><div class="seg">' +
+        LEVELS.map(([lv, label]) => '<button data-act="add-bot" data-v="' + lv + '">' + label + '</button>').join('') + '</div>' : '') +
+      '</div>' +
       (isHost
         ? '<button class="primary" data-act="start"' + (v.players.length < 2 ? ' disabled' : '') + '>Deal the first round</button>' +
           '<div class="muted">' + (v.players.length < 2 ? 'Waiting for at least one more player.' : (v.players.length > 2 ? 'Two decks will be used.' : 'One deck will be used.')) + '</div>'
@@ -1157,7 +1195,10 @@ button .muted b { color: #111; }
       table += '</div>';
     }
     if (!table) table = '<div class="empty">No melds on the table yet.<br>A player\'s first lay must be worth at least ' + K.OPEN_MIN + '.</div>';
-    const last = v.log.length ? '<div class="lastmove">' + esc(v.log[v.log.length - 1]) + '</div>' : '';
+    const recent = v.recent || [];
+    const last = myTurn && recent.length > 1
+      ? '<div class="recent">' + recent.map((l) => '<div>' + esc(l) + '</div>').join('') + '</div>'
+      : (v.log.length ? '<div class="lastmove">' + esc(v.log[v.log.length - 1]) + '</div>' : '');
 
     const canDraw = myTurn && ts && !ts.drawn;
     const drawn = myTurn && ts && ts.drawn;
@@ -1410,6 +1451,14 @@ button .muted b { color: #111; }
           return;
         }
         case 'home': goHome(); return;
+        case 'bot-level': ui.botLevel = el.dataset.v; LS.set('kalooki-bot', { level: ui.botLevel, count: ui.botCount || 1 }); document.getElementById('vsbot').innerHTML = vsBotHTML(); return;
+        case 'bot-count': ui.botCount = Number(el.dataset.v); LS.set('kalooki-bot', { level: ui.botLevel || 'medium', count: ui.botCount }); document.getElementById('vsbot').innerHTML = vsBotHTML(); return;
+        case 'play-bots': {
+          if (!myName()) { toast('Enter your name first'); return; }
+          const n = ui.botCount || 1, lv = ui.botLevel || 'medium';
+          createGame(Array.from({ length: n }, () => lv)); return;
+        }
+        case 'add-bot': hostCmd({ t: 'addbot', level: el.dataset.v }); return;
         case 'notif-on': ui.modal = null; enableNotifications(); return;
         case 'notif-off': ui.modal = null; disableNotifications(); return;
         case 'copy-games': {
