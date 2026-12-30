@@ -272,23 +272,33 @@ button .muted b { color: #111; }
     return out;
   }
 
-  /* Joker availability. A joker can't stand for a card when every copy of it (1 per deck) is
-     already in play on the table, counting real cards and other jokers standing for it.
-     Applies to jokers in sets, and to any joker taken off the table by a swap.
-     Only jokers being placed now (newIds) are checked. Returns a reason, or null if fine. */
+  /* No card may be on the table more times than it exists: once per deck.
+     Real cards and jokers standing in for a card both count as that card, so
+     - a joker can't stand for a card whose copies are all in play, and
+     - a real card can't be laid or added while a joker (and any other copies) already fill its places;
+       the player holding it can swap it for the joker instead.
+     Only cards being placed now (newIds) are checked. Returns a reason, or null if fine. */
   function jokerBlock(melds, decks, it, replaceId, newIds) {
+    const same = (x, r, s) => (isJ(x.c) ? (x.s && x.r === r && x.s === s) : (x.c.r === r && x.c.s === s));
     for (const sl of it.slots) {
-      if (!isJ(sl.c) || !newIds.has(sl.c.id) || !sl.s) continue;
-      if (it.type !== 'set' && !sl.c.freed) continue;
-      let count = 0;
+      if (!newIds.has(sl.c.id)) continue;
+      const joker = isJ(sl.c);
+      const r = joker ? sl.r : sl.c.r, s = joker ? sl.s : sl.c.s;
+      if (!s) continue;
+      let count = 0, jokerThere = false;
       const tally = (x) => {
-        if (x === sl) return;
-        if (isJ(x.c) ? (x.r === sl.r && x.s === sl.s) : (x.c.r === sl.r && x.c.s === sl.s)) count++;
+        if (x === sl || !same(x, r, s)) return;
+        count++;
+        if (isJ(x.c)) jokerThere = true;
       };
       for (const m of melds) if (m.id !== replaceId) m.slots.forEach(tally);
       it.slots.forEach(tally);
       if (count >= decks) {
-        return 'A joker can\'t be ' + repLabel(sl) + (decks > 1 ? ' - both are already in play.' : ' - it\'s already in play.');
+        const label = rankLabel(r) + SYM[s];
+        if (joker) return 'A joker can\'t be ' + label + (decks > 1 ? ' - both are already in play.' : ' - it\'s already in play.');
+        return jokerThere
+          ? 'A joker is already standing in for ' + label + '. Swap your ' + label + ' for that joker instead.'
+          : 'Every ' + label + ' is already on the table.';
       }
     }
     return null;
@@ -1240,6 +1250,10 @@ button .muted b { color: #111; }
     if (m && m.type === 'choice') {
       html = '<h2>' + esc(m.title) + '</h2><div class="opts">' + m.options.map((d, i) => '<button data-choice="' + i + '">' + d + '</button>').join('') +
         '</div><button class="ghost" data-act="close">Cancel</button>';
+    } else if (m && m.type === 'rejoin' && v) {
+      html = '<h2>Help a player back in</h2><p class="muted">If someone has lost the game from their phone, send them a link that puts them back in their seat with the same hand and score. Any link sent before stops working.</p><div class="opts">' +
+        v.players.filter((p) => p.id !== v.you && !p.bot && !p.left).map((p) => '<button data-act="rejoin-link" data-pid="' + esc(p.id) + '">Send a link to ' + esc(p.name) + '</button>').join('') +
+        '</div><button class="ghost" data-act="close">Cancel</button>';
     } else if (m && m.type === 'install') {
       html = '<h2>Turn alerts on iPhone</h2><div class="rules"><p>Apple only allows notifications from games added to the Home Screen.</p><ol>' +
         '<li>Tap the <b>Share</b> button in Safari (the square with an arrow).</li>' +
@@ -1257,6 +1271,7 @@ button .muted b { color: #111; }
         '<button data-act="share">Invite link (room ' + esc(v.code) + ')</button>' +
         '<button data-act="rules">Rules</button>' +
         '<button data-act="log">Game log</button>' +
+        (v.players.some((p) => p.id !== v.you && !p.bot && !p.left) ? '<button data-act="rejoin-menu">Help a player back in</button>' : '') +
         (notifState() === 'on' ? '<button data-act="notif-off">Turn off notifications</button>'
           : notifState() === 'unsupported' || notifState() === 'blocked' ? '' : '<button data-act="notif-on">Turn on notifications</button>') +
         (isHost && v.phase === 'play' ? '<button data-act="void">Scrap this round (no points)</button>' : '') +
@@ -1298,7 +1313,7 @@ button .muted b { color: #111; }
       '<li>Your first lay must be worth at least 40, from one meld or several laid in the same turn. Pictures count 10, aces 11, others face value, and a joker counts as the card it stands for.</li>' +
       '<li>You can only take the discard if you use it on the table that same turn.</li>' +
       '<li>Jokers can\'t be the majority of a meld: 2 jokers in a meld of 3 isn\'t allowed, 2 in 4 is fine.</li>' +
-      '<li>A joker in a set stands for a card of a chosen suit. It can\'t be a card that\'s already in play: with one deck, if that card is on the table; with two decks, if both copies are on the table.</li>' +
+      '<li>A joker stands for one exact card (in a set you choose its suit). No card can be on the table more times than it exists: once with one deck, twice with two. So a joker can\'t stand for a card that\'s already in play, and while a joker stands for a card you can\'t lay the real one - swap it for the joker instead.</li>' +
       '<li>Once you\'ve laid down at least 40 (in an earlier turn, or earlier in the same turn), you can take a joker off the table by swapping in the exact card it stands for. You must use that joker in the same turn, and the same in-play rule applies to where you put it.</li>' +
       '<li>Once you\'re down you can add cards to anyone\'s melds.</li>' +
       '<li>Go out by laying down all your cards, or by discarding your last card.</li>' +
@@ -1451,6 +1466,19 @@ button .muted b { color: #111; }
           return;
         }
         case 'home': goHome(); return;
+        case 'rejoin-menu': ui.modal = { type: 'rejoin' }; render(); return;
+        case 'rejoin-link': {
+          const p = v && v.players.find((x) => x.id === el.dataset.pid);
+          if (!p || !game || !confirm('Send ' + p.name + ' a link back into this game? Only use this if they have lost access.')) return;
+          ui.modal = null; render();
+          api('rekey', { code: game.code, key: game.key, pid: p.id }).then(async (r) => {
+            const url = location.origin + '/#rejoin=' + r.code + '.' + r.key + '.' + encodeURIComponent(r.name);
+            const text = r.name + ', tap this to get back into our Kalooki game (room ' + r.code + ')';
+            try { if (navigator.share) { await navigator.share({ title: 'Kalooki', text, url }); return; } } catch (e) { if (e && e.name === 'AbortError') { toast('Not sent. Make a new link from the Menu when ready.'); return; } }
+            try { await navigator.clipboard.writeText(url); toast('Link copied. Send it to ' + r.name + '.'); } catch (e) { toast(url); }
+          }, (e) => toast(errText(e)));
+          return;
+        }
         case 'bot-level': ui.botLevel = el.dataset.v; LS.set('kalooki-bot', { level: ui.botLevel, count: ui.botCount || 1 }); document.getElementById('vsbot').innerHTML = vsBotHTML(); return;
         case 'bot-count': ui.botCount = Number(el.dataset.v); LS.set('kalooki-bot', { level: ui.botLevel || 'medium', count: ui.botCount }); document.getElementById('vsbot').innerHTML = vsBotHTML(); return;
         case 'play-bots': {
@@ -1529,8 +1557,37 @@ button .muted b { color: #111; }
   });
 
   // Opening an invite link for a game we already know goes straight into it
+  // A rejoin link puts this phone back in its seat, however the link was opened
+  function handleRejoinLink() {
+    const rj = (location.hash || '').match(/rejoin=([A-Z]{5})\.([A-Za-z0-9_-]{10,64})\.?([^&]*)/);
+    if (!rj) return false;
+    const name = decodeURIComponent(rj[3] || '');
+    saveGame(rj[1], { key: rj[2], name: name || myName(), created: Date.now() });
+    if (name && !myName()) LS.set('kalooki-name', name);
+    history.replaceState(null, '', location.pathname + location.search);
+    updateManifestLink();
+    openGame(rj[1]);
+    setTimeout(() => toast('Welcome back, you\'re in your seat again'), 400);
+    if (pushSupported() && !(isIOS && !standalone())) syncSubscription().then(refreshNotifUI, () => {});
+    return true;
+  }
+  window.addEventListener('hashchange', () => {
+    if (handleRejoinLink()) return;
+    const h = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+    if (h.get('import')) {
+      const n = importGames(h.get('import'));
+      history.replaceState(null, '', location.pathname + location.search);
+      if (n > 0) { toast('Brought over ' + n + (n === 1 ? ' game' : ' games')); if (ui.screen === 'home') renderHome(); }
+      return;
+    }
+    const code = (h.get('g') || '').toUpperCase();
+    if (code && games()[code]) openGame(code);
+    else if (code && ui.screen === 'home') renderHome();
+  });
+
   (function boot() {
     const hash = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+    if (handleRejoinLink()) return;
     if (hash.get('import')) {
       const n = importGames(hash.get('import'));
       history.replaceState(null, '', location.pathname + location.search);

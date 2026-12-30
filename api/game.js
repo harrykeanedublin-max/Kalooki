@@ -12857,18 +12857,24 @@ var require_engine = __commonJS({
         return out;
       }
       function jokerBlock(melds, decks, it, replaceId, newIds) {
+        const same = (x, r, s) => isJ(x.c) ? x.s && x.r === r && x.s === s : x.c.r === r && x.c.s === s;
         for (const sl of it.slots) {
-          if (!isJ(sl.c) || !newIds.has(sl.c.id) || !sl.s) continue;
-          if (it.type !== "set" && !sl.c.freed) continue;
-          let count = 0;
+          if (!newIds.has(sl.c.id)) continue;
+          const joker = isJ(sl.c);
+          const r = joker ? sl.r : sl.c.r, s = joker ? sl.s : sl.c.s;
+          if (!s) continue;
+          let count = 0, jokerThere = false;
           const tally = (x) => {
-            if (x === sl) return;
-            if (isJ(x.c) ? x.r === sl.r && x.s === sl.s : x.c.r === sl.r && x.c.s === sl.s) count++;
+            if (x === sl || !same(x, r, s)) return;
+            count++;
+            if (isJ(x.c)) jokerThere = true;
           };
           for (const m of melds) if (m.id !== replaceId) m.slots.forEach(tally);
           it.slots.forEach(tally);
           if (count >= decks) {
-            return "A joker can't be " + repLabel(sl) + (decks > 1 ? " - both are already in play." : " - it's already in play.");
+            const label = rankLabel(r) + SYM[s];
+            if (joker) return "A joker can't be " + label + (decks > 1 ? " - both are already in play." : " - it's already in play.");
+            return jokerThere ? "A joker is already standing in for " + label + ". Swap your " + label + " for that joker instead." : "Every " + label + " is already on the table.";
           }
         }
         return null;
@@ -13479,11 +13485,17 @@ var require_bot = __commonJS({
         const best = bestCombo(candidates(st, st.hands[pid], cfg), 6e3);
         if (!best.list.length) return;
         const laid = K.newMeldValue(st);
-        if (!isDown(st, pid) && laid + best.v < K.OPEN_MIN) return;
+        const wasDown = isDown(st, pid);
+        if (!wasDown && laid + best.v < K.OPEN_MIN) return;
+        const before = JSON.stringify(st);
         let any = false;
         for (const c of best.list) {
           if (!stillMyTurn(st, pid)) return;
           if (layMeld(st, pid, c.ids, rnd)) any = true;
+        }
+        if (!wasDown && stillMyTurn(st, pid) && !isDown(st, pid)) {
+          restore(st, before);
+          return;
         }
         if (!any) return;
       }
@@ -13616,10 +13628,15 @@ var require_bot = __commonJS({
           playMelds(st, pid, cfg, rnd);
           if (!stillMyTurn(st, pid)) return;
         }
-        if (!discardBest(st, pid, cfg, rnd)) throw new Error("no legal discard");
+        if (!discardBest(st, pid, cfg, rnd)) {
+          K.act(st, pid, { type: "undo" }, rnd);
+          if (!st.ts.drawn) K.act(st, pid, { type: "draw", src: "stock" }, rnd);
+          if (!discardBest(st, pid, Object.assign({}, cfg, { discardSloppiness: 0 }), rnd)) throw new Error("no legal discard");
+        }
       } catch (e) {
         stats.fallbacks++;
         stats.lastError = e && e.message;
+        stats.lastState = start;
         restore(st, start);
         K.act(st, pid, { type: "draw", src: "stock" }, rnd);
         const c = st.hands[pid].find((x) => !K.isJ(x)) || st.hands[pid][0];
@@ -13905,6 +13922,30 @@ var require_api2 = __commonJS({
           });
           await notify(code, turnMessages(code, before, r.st, pid), ctx);
           return view(r.st, pid, r.v, code);
+        },
+        // Any player can issue a fresh pass for another person in the game who has lost theirs.
+        // The old pass stops working, so the link only ever lets one phone into that seat.
+        async rekey(b) {
+          const code = cleanCode(b.code);
+          const key = cleanKey(b.key);
+          const target = String(b.pid || "");
+          const fresh = secret();
+          let name;
+          await update(code, (st) => {
+            const me = who(st, key);
+            const p = st.players.find((x) => x.id === target);
+            if (!p || p.bot || p.left) throw httpErr(400, "That player can't be brought back in.");
+            if (p.id === me) throw httpErr(400, "You are already in this game.");
+            for (const k of Object.keys(st.keys)) if (st.keys[k] === target) delete st.keys[k];
+            st.keys[fresh] = target;
+            name = p.name;
+            st.logSeq = (st.logSeq || st.log.length) + 1;
+            st.log.push(nameOf(st, me) + " sent " + p.name + " a link to rejoin.");
+            if (st.log.length > 60) st.log.splice(0, st.log.length - 60);
+          });
+          await query("DELETE FROM kalooki_subs WHERE code = $1 AND pid = $2", [code, target]).catch(() => {
+          });
+          return { code, key: fresh, name };
         },
         async pushkey() {
           if (!opts.push) throw httpErr(501, "Notifications are not available.");
