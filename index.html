@@ -939,7 +939,8 @@ button .muted b { color: #111; }
   }
 
   async function joinGame(code) {
-    code = String(code).toUpperCase().replace(/[^A-Z]/g, '');
+    const fromLink = String(code).match(/[#&?]g=([A-Za-z]{5})/);
+    code = fromLink ? fromLink[1].toUpperCase() : String(code).toUpperCase().replace(/[^A-Z]/g, '');
     if (code.length !== 5) { toast('Room codes have 5 letters'); return; }
     if (games()[code]) { openGame(code); return; }
     if (busy) return;
@@ -949,6 +950,7 @@ button .muted b { color: #111; }
       saveGame(code, { key: r.key, name: myName(), created: Date.now() });
       afterNewGame();
       openGame(code, r);
+      if (isIOS && !standalone()) { ui.modal = { type: 'iosjoined' }; render(); }
     } catch (e) { toast(errText(e)); } finally { busy = false; }
   }
 
@@ -1087,13 +1089,22 @@ button .muted b { color: #111; }
     app.innerHTML =
       '<div class="wrap stack">' +
       '<div><h1>Kalooki</h1><div class="muted">House rules, 2 to 4 players. Play at your own pace - the game waits for you.</div></div>' +
+      (hashCode && !games()[hashCode]
+        ? '<div class="panel stack invite"><div><b>You\'re invited to room ' + esc(hashCode) + '</b><div class="muted">Check your name below, then tap Join to take your seat.</div></div>' +
+          '<button class="primary" data-act="join-invite" data-code="' + esc(hashCode) + '">Join room ' + esc(hashCode) + '</button></div>'
+        : '') +
       '<div class="panel stack"><label class="muted" for="nm">Your name</label>' +
       '<input id="nm" maxlength="16" autocomplete="nickname" placeholder="Your name" value="' + esc(myName()) + '"></div>' +
       '<div id="mylist">' + myListHTML() + '</div>' +
+      (isIOS && standalone()
+        ? '<div class="panel stack"><div><b>Joined a game in Safari?</b><div class="muted">Invite links open in Safari. To play them here: in Safari tap Copy my games, then come back and tap below. Or paste the invite link into Join a game.</div></div><button data-act="paste-games">Bring over games from Safari</button></div>'
+        : '') +
+      (isIOS && !standalone() && Object.keys(games()).length
+        ? '<div class="panel stack"><div><b>Play from your Home Screen icon?</b><div class="muted">It keeps its own list of games. Copy your games, then open the icon and tap Bring over games from Safari.</div></div><button data-act="copy-games">Copy my games</button></div>'
+        : '') +
       '<div id="notif">' + notifPanelHTML() + '</div>' +
-      (isIOS && standalone() ? '<div class="muted" style="text-align:center"><button class="ghost" data-act="paste-games" style="min-height:34px">Bring over games from Safari</button></div>' : '') +
       '<div class="panel stack"><div><b>Join a game</b></div>' +
-      '<div class="row"><input id="code" maxlength="5" placeholder="Room code" autocapitalize="characters" autocomplete="off" value="' + esc(hashCode) + '">' +
+ '<div class="row"><input id="code" placeholder="Room code or invite link" autocapitalize="none" autocorrect="off" autocomplete="off" value="' + esc(hashCode) + '">' +
       '<button class="primary" data-act="join">Join</button></div></div>' +
       '<div class="panel stack" id="vsbot">' + vsBotHTML() + '</div>' +
       '<div class="panel stack"><div><b>Start a game with friends</b></div><div class="muted">You\'ll get a room code and an invite link for your friends. You can add computer players too.</div>' +
@@ -1250,6 +1261,9 @@ button .muted b { color: #111; }
     if (m && m.type === 'choice') {
       html = '<h2>' + esc(m.title) + '</h2><div class="opts">' + m.options.map((d, i) => '<button data-choice="' + i + '">' + d + '</button>').join('') +
         '</div><button class="ghost" data-act="close">Cancel</button>';
+    } else if (m && m.type === 'iosjoined') {
+      html = '<h2>You\'ve joined</h2><p>If you play Kalooki from your Home Screen icon, add this game there too: tap <b>Copy my games</b>, open the icon, then tap <b>Bring over games from Safari</b>.</p>' +
+        '<button class="primary" data-act="copy-games">Copy my games</button><button class="ghost" data-act="close" style="margin-top:8px">I play in Safari</button>';
     } else if (m && m.type === 'rejoin' && v) {
       html = '<h2>Help a player back in</h2><p class="muted">If someone has lost the game from their phone, send them a link that puts them back in their seat with the same hand and score. Any link sent before stops working.</p><div class="opts">' +
         v.players.filter((p) => p.id !== v.you && !p.bot && !p.left).map((p) => '<button data-act="rejoin-link" data-pid="' + esc(p.id) + '">Send a link to ' + esc(p.name) + '</button>').join('') +
@@ -1466,6 +1480,10 @@ button .muted b { color: #111; }
           return;
         }
         case 'home': goHome(); return;
+        case 'join-invite': {
+          if (!myName()) { toast('Enter your name first'); const n = document.getElementById('nm'); if (n) n.focus(); return; }
+          joinGame(el.dataset.code); return;
+        }
         case 'rejoin-menu': ui.modal = { type: 'rejoin' }; render(); return;
         case 'rejoin-link': {
           const p = v && v.players.find((x) => x.id === el.dataset.pid);
@@ -1496,6 +1514,8 @@ button .muted b { color: #111; }
         }
         case 'paste-games': {
           (navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText() : Promise.reject()).then((t) => {
+            const inv = String(t).match(/[#&?]g=([A-Za-z]{5})/);
+            if (inv && !/import=/.test(t)) { joinGame(inv[1]); return; }
             const m = String(t).match(/import=([A-Za-z0-9_-]+)/);
             const n = m ? importGames(m[1]) : -1;
             if (n < 0) toast('Nothing to bring over. In Safari, open the game, tap Show me how, then Copy my games.');
